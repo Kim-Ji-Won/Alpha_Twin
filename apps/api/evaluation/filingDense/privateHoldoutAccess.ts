@@ -3,8 +3,11 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 
-import { DenseEvaluationError, type DenseEvalSplit } from './contracts.js';
-import { assessDatasetReadiness, evaluateDatasetCoverage, parseDatasetEnvelope } from './dataset.js';
+import { DENSE_EVAL_LARGE_PROFILE_ID, DENSE_EVAL_SMALL_PROFILE_ID, DenseEvaluationError, type DenseEvalSplit } from './contracts.js';
+import { assertBenchmarkEligible, assessDatasetReadiness, evaluateDatasetCoverage, parseDatasetEnvelope } from './dataset.js';
+import { DEFAULT_LIVE_CALL_BUDGET, runBenchmarkPreflight } from './preflight.js';
+import { finalEvaluationDenied, verifyFinalAuthorization, type SignedFinalAuthorization,
+  type SyntheticExecutionTrust } from './privateHoldoutFinalAuthorization.js';
 
 interface ApprovedDigest {
   readonly canonicalHash: string;
@@ -92,27 +95,80 @@ async function readSplit(root: string, id: string, split: DenseEvalSplit, approv
   }
 }
 
-// Validation only; keep the private tree stable and inaccessible to untrusted writers.
-// A later runner must consume the verified data in-process, not treat this receipt as a token.
+// Callers keep directory permissions stable; only this module owns the parsed envelopes.
+async function readVerifiedRelease(request: PrivateReleaseRequest, approval: Omit<PrivateReleaseApproval, 'finalEvaluationAuthorized'>) {
+  const { privateRoot, repositoryRoot, releaseId } = request;
+  if (privateRoot !== approval.privateRoot
+    || typeof releaseId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(releaseId)
+    || releaseId !== approval.releaseId) throw denied();
+  const devDigest = digest(approval.dev);
+  const holdoutDigest = digest(approval.holdout);
+  const repo = await directoryChain(repositoryRoot);
+  const custody = await directoryChain(privateRoot);
+  if (custody.includes(repo[0]!) || repo.includes(custody[0]!)) throw denied();
+  const dev = await readSplit(privateRoot, releaseId, 'dev', devDigest);
+  const holdout = await readSplit(privateRoot, releaseId, 'holdout', holdoutDigest);
+  if (!assessDatasetReadiness(dev, holdout).ready) throw denied();
+  const { warnings } = evaluateDatasetCoverage([...dev.payload.entries, ...holdout.payload.entries]);
+  return { dev, holdout, summary: { releaseId, devCount: dev.payload.entries.length, holdoutCount: holdout.payload.entries.length,
+    devCanonicalHash: dev.canonicalHash, holdoutCanonicalHash: holdout.canonicalHash, coverageWarnings: warnings } };
+}
+
 export async function verifyPrivateHoldoutRelease(request: PrivateReleaseRequest, approval: PrivateReleaseApproval) {
   try {
-    const { privateRoot, repositoryRoot, releaseId } = request;
-    if (approval.finalEvaluationAuthorized !== true || privateRoot !== approval.privateRoot
-      || typeof releaseId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(releaseId)
-      || releaseId !== approval.releaseId) throw denied();
-    const devDigest = digest(approval.dev);
-    const holdoutDigest = digest(approval.holdout);
-    const repo = await directoryChain(repositoryRoot);
-    const custody = await directoryChain(privateRoot);
-    if (custody.includes(repo[0]!) || repo.includes(custody[0]!)) throw denied();
-    const dev = await readSplit(privateRoot, releaseId, 'dev', devDigest);
-    const holdout = await readSplit(privateRoot, releaseId, 'holdout', holdoutDigest);
-    if (!assessDatasetReadiness(dev, holdout).ready) throw denied();
-    const { warnings } = evaluateDatasetCoverage([...dev.payload.entries, ...holdout.payload.entries]);
-    return { releaseId, devCount: dev.payload.entries.length, holdoutCount: holdout.payload.entries.length,
-      devCanonicalHash: dev.canonicalHash, holdoutCanonicalHash: holdout.canonicalHash, coverageWarnings: warnings };
+    if (approval.finalEvaluationAuthorized !== true) throw denied();
+    return (await readVerifiedRelease(request, approval)).summary;
   } catch {
-    // Neither parser input nor OS errors (which may include paths) cross this boundary.
     throw denied();
+  }
+}
+
+function freezeSnapshot(value: unknown): void {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeSnapshot(child);
+    Object.freeze(value);
+  }
+}
+
+function consumeOffline({ dev, holdout, summary }: Awaited<ReturnType<typeof readVerifiedRelease>>) {
+  let consumedCount = 0;
+  for (const split of [dev, holdout]) {
+    for (const entry of split.payload.entries) {
+      assertBenchmarkEligible(entry);
+      consumedCount++;
+    }
+  }
+  const preflight = runBenchmarkPreflight({ dev, holdout, database: null, liveBudget: DEFAULT_LIVE_CALL_BUDGET,
+    registeredProfiles: [], requiredProfileIds: [DENSE_EVAL_SMALL_PROFILE_ID, DENSE_EVAL_LARGE_PROFILE_ID],
+    pricingSnapshotProvided: false, benchmarkConfigValid: false, hostMetadataAvailable: false,
+    largeCalibrationStatus: 'not_verified', bothProfilesFullScopeReady: false, performanceFixtureCandidateRows: 0 });
+  if (preflight.ready) throw finalEvaluationDenied();
+  return { releaseId: summary.releaseId, devCount: summary.devCount, holdoutCount: summary.holdoutCount,
+    consumedCount, coverageWarnings: summary.coverageWarnings, benchmarkPreflightReady: preflight.ready,
+    benchmarkBlockers: preflight.reasons, benchmarkStatus: 'NOT_RUN' as const };
+}
+
+// One module instance, no eviction and no retry after I/O failure. Not durable or shared across workers.
+const spentApprovals = new Set<string>(), spentRuns = new Set<string>();
+const MAX_SYNTHETIC_RUNS = 256;
+
+export async function consumeSyntheticFinalEvaluation(input: SignedFinalAuthorization, trusted: SyntheticExecutionTrust) {
+  try {
+    const trust = { ...trusted };
+    verifyFinalAuthorization(input, trust);
+    const { finalApprovalId, runId, releaseId, repositoryRoot, privateRoot } = trust;
+    if (spentApprovals.size >= MAX_SYNTHETIC_RUNS || spentApprovals.has(finalApprovalId) || spentRuns.has(runId)) {
+      throw finalEvaluationDenied();
+    }
+    spentApprovals.add(finalApprovalId);
+    spentRuns.add(runId);
+    const snapshot = await readVerifiedRelease({ releaseId, repositoryRoot, privateRoot }, { releaseId, privateRoot,
+      dev: { canonicalHash: trust.devCanonicalHash, fileSha256: trust.devFileSha256 },
+      holdout: { canonicalHash: trust.holdoutCanonicalHash, fileSha256: trust.holdoutFileSha256 } });
+    freezeSnapshot(snapshot.dev);
+    freezeSnapshot(snapshot.holdout);
+    return { finalApprovalId, runId, ...consumeOffline(snapshot) };
+  } catch {
+    throw finalEvaluationDenied();
   }
 }

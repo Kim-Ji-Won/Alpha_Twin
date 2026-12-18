@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 
 import { DENSE_EVAL_LARGE_PROFILE_ID, DENSE_EVAL_SMALL_PROFILE_ID, DenseEvaluationError, type DenseEvalSplit } from './contracts.js';
 import { assertBenchmarkEligible, assessDatasetReadiness, evaluateDatasetCoverage, parseDatasetEnvelope } from './dataset.js';
 import { DEFAULT_LIVE_CALL_BUDGET, runBenchmarkPreflight } from './preflight.js';
 import { finalEvaluationDenied, verifyFinalAuthorization, type SignedFinalAuthorization,
   type SyntheticExecutionTrust } from './privateHoldoutFinalAuthorization.js';
+import { check, replayDenied, verifyReplayAuthorization, type IndependentReplayTrust, type ReplayAuthorization,
+  type SignedReplay } from './privateHoldoutSyntheticRunnerAuthorization.js';
 
 interface ApprovedDigest {
   readonly canonicalHash: string;
@@ -151,17 +154,23 @@ function consumeOffline({ dev, holdout, summary }: Awaited<ReturnType<typeof rea
 // One module instance, no eviction and no retry after I/O failure. Not durable or shared across workers.
 const spentApprovals = new Set<string>(), spentRuns = new Set<string>();
 const MAX_SYNTHETIC_RUNS = 256;
+const reservations = { offline: 0, replay: 0 };
+
+function reserve(route: keyof typeof reservations, approval: string, run: string) {
+  if (reservations[route] >= MAX_SYNTHETIC_RUNS || spentApprovals.has(approval) || spentRuns.has(run)) {
+    throw finalEvaluationDenied();
+  }
+  spentApprovals.add(approval);
+  spentRuns.add(run);
+  reservations[route]++;
+}
 
 export async function consumeSyntheticFinalEvaluation(input: SignedFinalAuthorization, trusted: SyntheticExecutionTrust) {
   try {
     const trust = { ...trusted };
     verifyFinalAuthorization(input, trust);
     const { finalApprovalId, runId, releaseId, repositoryRoot, privateRoot } = trust;
-    if (spentApprovals.size >= MAX_SYNTHETIC_RUNS || spentApprovals.has(finalApprovalId) || spentRuns.has(runId)) {
-      throw finalEvaluationDenied();
-    }
-    spentApprovals.add(finalApprovalId);
-    spentRuns.add(runId);
+    reserve('offline', finalApprovalId, runId);
     const snapshot = await readVerifiedRelease({ releaseId, repositoryRoot, privateRoot }, { releaseId, privateRoot,
       dev: { canonicalHash: trust.devCanonicalHash, fileSha256: trust.devFileSha256 },
       holdout: { canonicalHash: trust.holdoutCanonicalHash, fileSha256: trust.holdoutFileSha256 } });
@@ -171,4 +180,42 @@ export async function consumeSyntheticFinalEvaluation(input: SignedFinalAuthoriz
   } catch {
     throw finalEvaluationDenied();
   }
+}
+
+// This exact offline preflight is expected to fail only on operational prerequisites.
+const offlineBlockers = [
+  'PROFILE_NOT_REGISTERED:' + DENSE_EVAL_SMALL_PROFILE_ID, 'PROFILE_NOT_REGISTERED:' + DENSE_EVAL_LARGE_PROFILE_ID,
+  'PRODUCTION_DATABASE_GUARD', 'LIVE_BUDGET_NOT_APPROVED', 'PRICING_SNAPSHOT_MISSING', 'BENCHMARK_CONFIG_INVALID',
+  'HOST_METADATA_MISSING', 'LARGE_CALIBRATION_NOT_VERIFIED', 'PROFILE_SCOPE_NOT_READY', 'PERFORMANCE_FIXTURE_BELOW_40K',
+];
+
+type Handoff = { auth: ReplayAuthorization; snapshot: Awaited<ReturnType<typeof readVerifiedRelease>> };
+const handoffs = new WeakSet<Handoff>();
+
+/** @internal Only the fixed consumer may claim the exact, never returned Access handoff. */
+export function claimReplayHandoff(value: unknown): asserts value is Handoff {
+  check(handoffs.delete(value as Handoff));
+}
+
+export async function rehearseSyntheticRunner(signedReplay: SignedReplay, independentReplayTrust: IndependentReplayTrust,
+  fixtureBytes: Uint8Array) {
+  try {
+    const auth = verifyReplayAuthorization(signedReplay, independentReplayTrust, fixtureBytes);
+    const { finalApprovalId, runId, releaseId, repositoryRoot, privateRoot } = auth;
+    reserve('replay', finalApprovalId, runId);
+    const sandbox = dirname(privateRoot);
+    check(/^alpha-twin-i2bs-[A-Za-z0-9]{6}$/.test(basename(sandbox)) && dirname(sandbox) === await realpath(tmpdir())
+      && repositoryRoot === join(sandbox, 'repo') && privateRoot === join(sandbox, 'synthetic-only'));
+    const snapshot = await readVerifiedRelease({ releaseId, repositoryRoot, privateRoot }, { releaseId, privateRoot,
+      dev: { canonicalHash: auth.devCanonicalHash, fileSha256: auth.devFileSha256 },
+      holdout: { canonicalHash: auth.holdoutCanonicalHash, fileSha256: auth.holdoutFileSha256 } });
+    freezeSnapshot(snapshot);
+    const { benchmarkBlockers, benchmarkStatus } = consumeOffline(snapshot);
+    check(benchmarkBlockers.length === offlineBlockers.length && offlineBlockers.every(b => benchmarkBlockers.includes(b)));
+    const { replaySyntheticResponses } = await import('./privateHoldoutSyntheticRunnerReplay.js');
+    const handoff = { auth, snapshot };
+    handoffs.add(handoff);
+    const candidate = replaySyntheticResponses(handoff);
+    return { status: 'SYNTHETIC_VALIDATED' as const, benchmarkStatus, candidate };
+  } catch { throw replayDenied(); }
 }
